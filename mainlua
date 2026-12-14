@@ -7,46 +7,14 @@ local VirtualInputManager = pcall(function() return game:GetService("VirtualInpu
 
 local player = Players.LocalPlayer
 
+-- LootLabs sayfasında kullanıcıya göstereceğin key ve link
+local EXPECTED_KEY = "merhaba"
+local LOOTLABS_URL = "https://links.lootlabs.gg/s?3s7oSoV1"
+local KEY_LINK_TEXT = "Get Key: LootLabs"
+
 local FOOT_OFFSET_PRESETS = { 0.0, 0.2, 0.4, 0.6, 0.8, 1.0, 1.4, 2.0 }
 local FLY_SPEED_PRESETS = { 120, 165, 210, 260 }
 local REFRESH_INTERVAL = 300 -- 5 minutes
-
-local state = {
-	killed = false,
-	menuOpen = true,
-	menuKey = Enum.KeyCode.RightShift,
-	windowFocused = true,
-	targetPlayer = nil,
-	playerList = {},
-	listIndex = 0,
-	offsetIdx = 2,
-	flySpeedIdx = 2,
-	lastClickAt = 0,
-	clickInterval = 0.065,
-	lastStepAt = os.clock(),
-	lastRefreshAt = 0,
-	savedCanCollide = {},
-	hiddenGuis = {},
-	noclipActive = false,
-	connections = {},
-	refreshUiCallback = nil
-}
-
-local options = {
-	autoKillFarm = true,
-	fullNoclip = true,
-	antiRagdoll = true,
-	hideNameplate = true
-}
-
-local mainFrame
-
-local function bind(conn)
-	if conn then
-		table.insert(state.connections, conn)
-	end
-	return conn
-end
 
 local function makeName(len)
 	local chars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
@@ -58,817 +26,1002 @@ local function makeName(len)
 	return table.concat(out)
 end
 
-local function getRoot(char)
-	if not char then return nil end
-	return char:FindFirstChild("HumanoidRootPart")
-		or char:FindFirstChild("UpperTorso")
-		or char:FindFirstChild("Torso")
-end
-
-local function getHeadTopToRootOffset(char)
-	local root = getRoot(char)
-	local head = char and char:FindFirstChild("Head")
-	if root and head and root:IsA("BasePart") and head:IsA("BasePart") then
-		local topOffset = (head.Position.Y - root.Position.Y) + (head.Size.Y * 0.5)
-		if topOffset > 0.5 and topOffset < 6 then
-			return topOffset
+local function copyToClipboard(text)
+	local clipFn = setclipboard or toclipboard or (Clipboard and Clipboard.set)
+	if type(clipFn) == "function" then
+		local ok = pcall(clipFn, text)
+		if ok then
+			return true
 		end
 	end
-	return 1.85
+	return false
 end
 
-local function getFootBottomReference(char)
-	if not char then return nil end
-	local leftFoot = char:FindFirstChild("LeftFoot") or char:FindFirstChild("Left Leg")
-	local rightFoot = char:FindFirstChild("RightFoot") or char:FindFirstChild("Right Leg")
-	local root = getRoot(char)
+local function startMainScript()
+	local state = {
+		killed = false,
+		menuOpen = true,
+		menuKey = Enum.KeyCode.RightShift,
+		windowFocused = true,
+		targetPlayer = nil,
+		playerList = {},
+		listIndex = 0,
+		offsetIdx = 2,
+		flySpeedIdx = 2,
+		lastClickAt = 0,
+		clickInterval = 0.065,
+		lastStepAt = os.clock(),
+		lastRefreshAt = 0,
+		savedCanCollide = {},
+		hiddenGuis = {},
+		noclipActive = false,
+		connections = {},
+		refreshUiCallback = nil
+	}
 
-	local parts = {}
-	if leftFoot and leftFoot:IsA("BasePart") then table.insert(parts, leftFoot) end
-	if rightFoot and rightFoot:IsA("BasePart") then table.insert(parts, rightFoot) end
+	local options = {
+		autoKillFarm = false,
+		fullNoclip = false,
+		antiRagdoll = false,
+		hideNameplate = false
+	}
 
-	if #parts > 0 then
-		local sumXZ = Vector3.zero
-		local minBottomY = math.huge
-		for _, p in ipairs(parts) do
-			sumXZ += Vector3.new(p.Position.X, 0, p.Position.Z)
-			local bottomY = p.Position.Y - (p.Size.Y * 0.5)
-			if bottomY < minBottomY then
-				minBottomY = bottomY
+	local mainFrame
+
+	local function bind(conn)
+		if conn then
+			table.insert(state.connections, conn)
+		end
+		return conn
+	end
+
+	local function getRoot(char)
+		if not char then return nil end
+		return char:FindFirstChild("HumanoidRootPart")
+			or char:FindFirstChild("UpperTorso")
+			or char:FindFirstChild("Torso")
+	end
+
+	local function getHeadTopToRootOffset(char)
+		local root = getRoot(char)
+		local head = char and char:FindFirstChild("Head")
+		if root and head and root:IsA("BasePart") and head:IsA("BasePart") then
+			local topOffset = (head.Position.Y - root.Position.Y) + (head.Size.Y * 0.5)
+			if topOffset > 0.5 and topOffset < 6 then
+				return topOffset
 			end
 		end
-		local avgXZ = sumXZ / #parts
-		return Vector3.new(avgXZ.X, minBottomY, avgXZ.Z)
-	elseif root then
-		return Vector3.new(root.Position.X, root.Position.Y - 2.6, root.Position.Z)
-	end
-	return nil
-end
-
-local function isAlivePlayer(plr)
-	if not plr or plr == player or not plr.Parent then return false end
-	local char = plr.Character
-	if not char then return false end
-	local hum = char:FindFirstChildOfClass("Humanoid")
-	local root = getRoot(char)
-	if not hum or not root then return false end
-	if hum.Health <= 0 or hum:GetState() == Enum.HumanoidStateType.Dead then
-		return false
-	end
-	return true
-end
-
-local function isPointInUi(pos)
-	if not mainFrame or not mainFrame.Visible or not state.windowFocused then return false end
-	local absPos = mainFrame.AbsolutePosition
-	local absSize = mainFrame.AbsoluteSize
-	return pos.X >= absPos.X and pos.X <= (absPos.X + absSize.X)
-		and pos.Y >= absPos.Y and pos.Y <= (absPos.Y + absSize.Y)
-end
-
-local function isSafeToFarmClick(clickX, clickY)
-	if state.killed or not options.autoKillFarm then return false end
-	if state.windowFocused and UserInputService:GetFocusedTextBox() then return false end
-
-	if state.windowFocused then
-		local mousePos = UserInputService:GetMouseLocation()
-		if isPointInUi(mousePos) then
-			return false
-		end
-		if clickX and clickY and isPointInUi(Vector2.new(clickX, clickY)) then
-			return false
-		end
+		return 1.85
 	end
 
-	return true
-end
+	local function getFootBottomReference(char)
+		if not char then return nil end
+		local leftFoot = char:FindFirstChild("LeftFoot") or char:FindFirstChild("Left Leg")
+		local rightFoot = char:FindFirstChild("RightFoot") or char:FindFirstChild("Right Leg")
+		local root = getRoot(char)
 
-local function setCharacterNameplateHidden(char, hide)
-	if not char then return end
-	if hide then
-		for _, d in ipairs(char:GetDescendants()) do
-			if d:IsA("BillboardGui") then
-				if state.hiddenGuis[d] == nil then
-					state.hiddenGuis[d] = d.Enabled
-				end
-				d.Enabled = false
-			end
-		end
-	else
-		for guiObj, oldEnabled in pairs(state.hiddenGuis) do
-			if guiObj and guiObj.Parent and guiObj:IsA("BillboardGui") then
-				pcall(function() guiObj.Enabled = oldEnabled end)
-			end
-		end
-		table.clear(state.hiddenGuis)
-	end
-end
+		local parts = {}
+		if leftFoot and leftFoot:IsA("BasePart") then table.insert(parts, leftFoot) end
+		if rightFoot and rightFoot:IsA("BasePart") then table.insert(parts, rightFoot) end
 
-local function applyFullNoclipStep(enable)
-	local char = player.Character
-	if not char then return end
-
-	if enable and options.fullNoclip then
-		state.noclipActive = true
-		for _, part in ipairs(char:GetDescendants()) do
-			if part:IsA("BasePart") then
-				if state.savedCanCollide[part] == nil then
-					state.savedCanCollide[part] = part.CanCollide
-				end
-				if part.CanCollide then
-					part.CanCollide = false
+		if #parts > 0 then
+			local sumXZ = Vector3.zero
+			local minBottomY = math.huge
+			for _, p in ipairs(parts) do
+				sumXZ += Vector3.new(p.Position.X, 0, p.Position.Z)
+				local bottomY = p.Position.Y - (p.Size.Y * 0.5)
+				if bottomY < minBottomY then
+					minBottomY = bottomY
 				end
 			end
+			local avgXZ = sumXZ / #parts
+			return Vector3.new(avgXZ.X, minBottomY, avgXZ.Z)
+		elseif root then
+			return Vector3.new(root.Position.X, root.Position.Y - 2.6, root.Position.Z)
 		end
-	else
-		if not state.noclipActive then return end
-		state.noclipActive = false
-		for part, oldVal in pairs(state.savedCanCollide) do
-			if part and part.Parent and part:IsA("BasePart") then
-				pcall(function()
-					part.CanCollide = oldVal
-				end)
-			end
-		end
-		table.clear(state.savedCanCollide)
-	end
-end
-
-local function applyAntiRagdoll(char)
-	if not options.antiRagdoll or not char then return end
-	local hum = char:FindFirstChildOfClass("Humanoid")
-	if not hum then return end
-
-	pcall(function()
-		hum:SetStateEnabled(Enum.HumanoidStateType.Ragdoll, false)
-		hum:SetStateEnabled(Enum.HumanoidStateType.FallingDown, false)
-		hum.PlatformStand = false
-		hum.Sit = false
-
-		local st = hum:GetState()
-		if st == Enum.HumanoidStateType.Ragdoll
-			or st == Enum.HumanoidStateType.FallingDown
-			or st == Enum.HumanoidStateType.PlatformStand
-			or st == Enum.HumanoidStateType.Physics then
-			hum:ChangeState(Enum.HumanoidStateType.Running)
-		end
-	end)
-
-	for _, d in ipairs(char:GetDescendants()) do
-		if d:IsA("BallSocketConstraint") or d:IsA("HingeConstraint") or d:IsA("NoCollisionConstraint") then
-			if d.Name:lower():find("ragdoll") then
-				pcall(function() d:Destroy() end)
-			end
-		elseif d:IsA("Motor6D") then
-			if d.Enabled == false then
-				pcall(function() d.Enabled = true end)
-			end
-		end
-	end
-end
-
-local function selectNextAliveTarget(excludePlr)
-	local candidates = {}
-	for _, plr in ipairs(Players:GetPlayers()) do
-		if plr ~= player and plr ~= excludePlr and isAlivePlayer(plr) then
-			table.insert(candidates, plr)
-		end
-	end
-
-	if #candidates == 0 then
-		state.targetPlayer = nil
-		if state.refreshUiCallback then state.refreshUiCallback() end
 		return nil
 	end
 
-	local chosen = candidates[1]
-	state.targetPlayer = chosen
-	for idx, plr in ipairs(state.playerList) do
-		if plr == chosen then
-			state.listIndex = idx
-			break
+	local function isAlivePlayer(plr)
+		if not plr or plr == player or not plr.Parent then return false end
+		local char = plr.Character
+		if not char then return false end
+		local hum = char:FindFirstChildOfClass("Humanoid")
+		local root = getRoot(char)
+		if not hum or not root then return false end
+		if hum.Health <= 0 or hum:GetState() == Enum.HumanoidStateType.Dead then
+			return false
 		end
+		return true
 	end
 
-	if state.refreshUiCallback then state.refreshUiCallback() end
-	return chosen
-end
-
-local function refreshPlayerList(keepCurrentTarget)
-	local list = {}
-	for _, plr in ipairs(Players:GetPlayers()) do
-		if plr ~= player then
-			table.insert(list, plr)
-		end
+	local function isPointInUi(pos)
+		if not mainFrame or not mainFrame.Visible or not state.windowFocused then return false end
+		local absPos = mainFrame.AbsolutePosition
+		local absSize = mainFrame.AbsoluteSize
+		return pos.X >= absPos.X and pos.X <= (absPos.X + absSize.X)
+			and pos.Y >= absPos.Y and pos.Y <= (absPos.Y + absSize.Y)
 	end
-	state.playerList = list
-	state.lastRefreshAt = os.clock()
 
-	if #list == 0 then
-		state.listIndex = 0
-		state.targetPlayer = nil
-	else
-		if keepCurrentTarget and state.targetPlayer and table.find(list, state.targetPlayer) and isAlivePlayer(state.targetPlayer) then
-			state.listIndex = table.find(list, state.targetPlayer)
+	local function isSafeToFarmClick(clickX, clickY)
+		if state.killed or not options.autoKillFarm then return false end
+		if state.windowFocused and UserInputService:GetFocusedTextBox() then return false end
+
+		if state.windowFocused then
+			local mousePos = UserInputService:GetMouseLocation()
+			if isPointInUi(mousePos) then
+				return false
+			end
+			if clickX and clickY and isPointInUi(Vector2.new(clickX, clickY)) then
+				return false
+			end
+		end
+
+		return true
+	end
+
+	local function setCharacterNameplateHidden(char, hide)
+		if not char then return end
+		if hide then
+			for _, d in ipairs(char:GetDescendants()) do
+				if d:IsA("BillboardGui") then
+					if state.hiddenGuis[d] == nil then
+						state.hiddenGuis[d] = d.Enabled
+					end
+					d.Enabled = false
+				end
+			end
 		else
-			state.listIndex = math.clamp(state.listIndex, 1, #list)
-			state.targetPlayer = list[state.listIndex]
-			if not isAlivePlayer(state.targetPlayer) then
-				selectNextAliveTarget(nil)
+			for guiObj, oldEnabled in pairs(state.hiddenGuis) do
+				if guiObj and guiObj.Parent and guiObj:IsA("BillboardGui") then
+					pcall(function() guiObj.Enabled = oldEnabled end)
+				end
+			end
+			table.clear(state.hiddenGuis)
+		end
+	end
+
+	local function applyFullNoclipStep(enable)
+		local char = player.Character
+		if not char then return end
+
+		if enable and options.fullNoclip then
+			state.noclipActive = true
+			for _, part in ipairs(char:GetDescendants()) do
+				if part:IsA("BasePart") then
+					if state.savedCanCollide[part] == nil then
+						state.savedCanCollide[part] = part.CanCollide
+					end
+					if part.CanCollide then
+						part.CanCollide = false
+					end
+				end
+			end
+		else
+			if not state.noclipActive then return end
+			state.noclipActive = false
+			for part, oldVal in pairs(state.savedCanCollide) do
+				if part and part.Parent and part:IsA("BasePart") then
+					pcall(function()
+						part.CanCollide = oldVal
+					end)
+				end
+			end
+			table.clear(state.savedCanCollide)
+		end
+	end
+
+	local function applyAntiRagdoll(char)
+		if not options.antiRagdoll or not char then return end
+		local hum = char:FindFirstChildOfClass("Humanoid")
+		if not hum then return end
+
+		pcall(function()
+			hum:SetStateEnabled(Enum.HumanoidStateType.Ragdoll, false)
+			hum:SetStateEnabled(Enum.HumanoidStateType.FallingDown, false)
+			hum.PlatformStand = false
+			hum.Sit = false
+
+			local st = hum:GetState()
+			if st == Enum.HumanoidStateType.Ragdoll
+				or st == Enum.HumanoidStateType.FallingDown
+				or st == Enum.HumanoidStateType.PlatformStand
+				or st == Enum.HumanoidStateType.Physics then
+				hum:ChangeState(Enum.HumanoidStateType.Running)
+			end
+		end)
+
+		for _, d in ipairs(char:GetDescendants()) do
+			if d:IsA("BallSocketConstraint") or d:IsA("HingeConstraint") or d:IsA("NoCollisionConstraint") then
+				if d.Name:lower():find("ragdoll") then
+					pcall(function() d:Destroy() end)
+				end
+			elseif d:IsA("Motor6D") then
+				if d.Enabled == false then
+					pcall(function() d.Enabled = true end)
+				end
 			end
 		end
 	end
 
-	if state.refreshUiCallback then
-		state.refreshUiCallback()
-	end
-end
+	local function selectNextAliveTarget(excludePlr)
+		local candidates = {}
+		for _, plr in ipairs(Players:GetPlayers()) do
+			if plr ~= player and plr ~= excludePlr and isAlivePlayer(plr) then
+				table.insert(candidates, plr)
+			end
+		end
 
-local function cycleTargetPlayer()
-	if #state.playerList == 0 then
-		refreshPlayerList(false)
-		return
-	end
-
-	local total = #state.playerList
-	for _ = 1, total do
-		state.listIndex = (state.listIndex % total) + 1
-		local candidate = state.playerList[state.listIndex]
-		if isAlivePlayer(candidate) then
-			state.targetPlayer = candidate
+		if #candidates == 0 then
+			state.targetPlayer = nil
 			if state.refreshUiCallback then state.refreshUiCallback() end
+			return nil
+		end
+
+		local chosen = candidates[1]
+		state.targetPlayer = chosen
+		for idx, plr in ipairs(state.playerList) do
+			if plr == chosen then
+				state.listIndex = idx
+				break
+			end
+		end
+
+		if state.refreshUiCallback then state.refreshUiCallback() end
+		return chosen
+	end
+
+	local function refreshPlayerList(keepCurrentTarget)
+		local list = {}
+		for _, plr in ipairs(Players:GetPlayers()) do
+			if plr ~= player then
+				table.insert(list, plr)
+			end
+		end
+		state.playerList = list
+		state.lastRefreshAt = os.clock()
+
+		if #list == 0 then
+			state.listIndex = 0
+			state.targetPlayer = nil
+		else
+			if keepCurrentTarget and state.targetPlayer and table.find(list, state.targetPlayer) and isAlivePlayer(state.targetPlayer) then
+				state.listIndex = table.find(list, state.targetPlayer)
+			else
+				state.listIndex = math.clamp(state.listIndex, 1, #list)
+				state.targetPlayer = list[state.listIndex]
+				if not isAlivePlayer(state.targetPlayer) then
+					selectNextAliveTarget(nil)
+				end
+			end
+		end
+
+		if state.refreshUiCallback then
+			state.refreshUiCallback()
+		end
+	end
+
+	local function cycleTargetPlayer()
+		if #state.playerList == 0 then
+			refreshPlayerList(false)
 			return
 		end
-	end
 
-	selectNextAliveTarget(nil)
-end
-
-local function fireAttackRemotes(tool, targetPlr)
-	local targetChar = targetPlr and targetPlr.Character
-	local targetRoot = targetChar and getRoot(targetChar)
-	local targetHum = targetChar and targetChar:FindFirstChildOfClass("Humanoid")
-
-	local candidates = {}
-	if tool then
-		for _, d in ipairs(tool:GetDescendants()) do
-			if d:IsA("RemoteEvent") or d:IsA("UnreliableRemoteEvent") then
-				table.insert(candidates, d)
+		local total = #state.playerList
+		for _ = 1, total do
+			state.listIndex = (state.listIndex % total) + 1
+			local candidate = state.playerList[state.listIndex]
+			if isAlivePlayer(candidate) then
+				state.targetPlayer = candidate
+				if state.refreshUiCallback then state.refreshUiCallback() end
+				return
 			end
 		end
+
+		selectNextAliveTarget(nil)
 	end
 
-	for _, folderName in ipairs({ "Remotes", "Events", "Combat", "Weapons", "Tools" }) do
-		local f = ReplicatedStorage:FindFirstChild(folderName)
-		if f then
-			for _, d in ipairs(f:GetDescendants()) do
+	local function fireAttackRemotes(tool, targetPlr)
+		local targetChar = targetPlr and targetPlr.Character
+		local targetRoot = targetChar and getRoot(targetChar)
+		local targetHum = targetChar and targetChar:FindFirstChildOfClass("Humanoid")
+
+		local candidates = {}
+		if tool then
+			for _, d in ipairs(tool:GetDescendants()) do
 				if d:IsA("RemoteEvent") or d:IsA("UnreliableRemoteEvent") then
-					local n = d.Name:lower()
-					if n:find("hit") or n:find("attack") or n:find("swing") or n:find("punch") or n:find("damage") or n:find("slash") then
-						table.insert(candidates, d)
+					table.insert(candidates, d)
+				end
+			end
+		end
+
+		for _, folderName in ipairs({ "Remotes", "Events", "Combat", "Weapons", "Tools" }) do
+			local f = ReplicatedStorage:FindFirstChild(folderName)
+			if f then
+				for _, d in ipairs(f:GetDescendants()) do
+					if d:IsA("RemoteEvent") or d:IsA("UnreliableRemoteEvent") then
+						local n = d.Name:lower()
+						if n:find("hit") or n:find("attack") or n:find("swing") or n:find("punch") or n:find("damage") or n:find("slash") then
+							table.insert(candidates, d)
+						end
 					end
 				end
 			end
 		end
-	end
 
-	for _, rem in ipairs(candidates) do
-		pcall(function() rem:FireServer() end)
-		if targetRoot then
-			pcall(function() rem:FireServer(targetRoot.Position) end)
-			pcall(function() rem:FireServer(targetChar) end)
-			pcall(function() rem:FireServer(targetHum) end)
+		for _, rem in ipairs(candidates) do
+			pcall(function() rem:FireServer() end)
+			if targetRoot then
+				pcall(function() rem:FireServer(targetRoot.Position) end)
+				pcall(function() rem:FireServer(targetChar) end)
+				pcall(function() rem:FireServer(targetHum) end)
+			end
 		end
 	end
-end
 
-local function triggerFarmLeftClick()
-	local now = os.clock()
-	if (now - state.lastClickAt) < state.clickInterval then return end
+	local function triggerFarmLeftClick()
+		local now = os.clock()
+		if (now - state.lastClickAt) < state.clickInterval then return end
 
-	local cam = workspace.CurrentCamera
-	local vp = cam and cam.ViewportSize or Vector2.new(1280, 720)
-	local clickX = vp.X * 0.5
-	local clickY = vp.Y * 0.5
+		local cam = workspace.CurrentCamera
+		local vp = cam and cam.ViewportSize or Vector2.new(1280, 720)
+		local clickX = vp.X * 0.5
+		local clickY = vp.Y * 0.5
 
-	if not isSafeToFarmClick(clickX, clickY) then return end
-	state.lastClickAt = now
+		if not isSafeToFarmClick(clickX, clickY) then return end
+		state.lastClickAt = now
 
-	local myChar = player.Character
-	local tool = myChar and myChar:FindFirstChildOfClass("Tool")
+		local myChar = player.Character
+		local tool = myChar and myChar:FindFirstChildOfClass("Tool")
 
-	-- Pencere odak kaybettiğinde (Alt-Tab) tool aktivasyonu + remote fallback
-	if not state.windowFocused then
+		if not state.windowFocused then
+			if tool then
+				pcall(function() tool:Activate() end)
+			end
+			fireAttackRemotes(tool, state.targetPlayer)
+			if mouse1click then
+				pcall(mouse1click)
+			end
+			return
+		end
+
+		if mouse1click then
+			pcall(mouse1click)
+		elseif VirtualInputManager then
+			pcall(function()
+				VirtualInputManager:SendMouseButtonEvent(clickX, clickY, 0, true, game, 1)
+				task.delay(0.015, function()
+					if state.killed or not isSafeToFarmClick(clickX, clickY) then return end
+					pcall(function()
+						VirtualInputManager:SendMouseButtonEvent(clickX, clickY, 0, false, game, 1)
+					end)
+				end)
+			end)
+		end
+
 		if tool then
 			pcall(function() tool:Activate() end)
 		end
-		fireAttackRemotes(tool, state.targetPlayer)
-		if mouse1click then
-			pcall(mouse1click)
-		end
-		return
 	end
 
-	if mouse1click then
-		pcall(mouse1click)
-	elseif VirtualInputManager then
+	local function stepAutoKillFarm(dt)
+		if not options.autoKillFarm then
+			applyFullNoclipStep(false)
+			return
+		end
+
+		if not isAlivePlayer(state.targetPlayer) then
+			selectNextAliveTarget(state.targetPlayer)
+		end
+
+		local target = state.targetPlayer
+		if not target or not isAlivePlayer(target) then
+			applyFullNoclipStep(false)
+			return
+		end
+
+		local myChar = player.Character
+		local myRoot = getRoot(myChar)
+		local footBottom = getFootBottomReference(target.Character)
+		if not myChar or not myRoot or not footBottom then return end
+
+		applyFullNoclipStep(true)
+		applyAntiRagdoll(myChar)
+
+		local touchGap = FOOT_OFFSET_PRESETS[state.offsetIdx] or 0.2
+		local headTopOffset = getHeadTopToRootOffset(myChar)
+		local desiredRootPos = Vector3.new(footBottom.X, footBottom.Y - headTopOffset - touchGap, footBottom.Z)
+
+		local delta = desiredRootPos - myRoot.Position
+		local dist = delta.Magnitude
+		local flySpeed = FLY_SPEED_PRESETS[state.flySpeedIdx] or 165
+		local stepDist = math.min(dist, flySpeed * math.max(dt, 0.015))
+
+		local nextPos = dist > 0.05 and (myRoot.Position + (delta.Unit * stepDist)) or desiredRootPos
+		local _, yRot, _ = myRoot.CFrame:ToOrientation()
+
 		pcall(function()
-			VirtualInputManager:SendMouseButtonEvent(clickX, clickY, 0, true, game, 1)
-			task.delay(0.015, function()
-				if state.killed or not isSafeToFarmClick(clickX, clickY) then return end
-				pcall(function()
-					VirtualInputManager:SendMouseButtonEvent(clickX, clickY, 0, false, game, 1)
-				end)
-			end)
+			myRoot.AssemblyLinearVelocity = Vector3.zero
+			myRoot.AssemblyAngularVelocity = Vector3.zero
+			myRoot.CFrame = CFrame.new(nextPos) * CFrame.Angles(0, yRot, 0)
 		end)
+
+		triggerFarmLeftClick()
 	end
 
-	if tool then
-		pcall(function() tool:Activate() end)
-	end
-end
+	local function hookCharacterSafety(char)
+		if not char then return end
+		applyAntiRagdoll(char)
+		if options.hideNameplate then
+			setCharacterNameplateHidden(char, true)
+		end
 
-local function stepAutoKillFarm(dt)
-	if not options.autoKillFarm then
-		applyFullNoclipStep(false)
-		return
-	end
+		bind(char.DescendantAdded:Connect(function(desc)
+			if state.killed then return end
+			if options.fullNoclip and state.noclipActive and desc:IsA("BasePart") then
+				if state.savedCanCollide[desc] == nil then
+					state.savedCanCollide[desc] = desc.CanCollide
+				end
+				pcall(function() desc.CanCollide = false end)
+			end
+			if options.antiRagdoll and (desc:IsA("BallSocketConstraint") or desc:IsA("HingeConstraint")) then
+				if desc.Name:lower():find("ragdoll") then
+					pcall(function() desc:Destroy() end)
+				end
+			end
+			if options.hideNameplate and desc:IsA("BillboardGui") then
+				if state.hiddenGuis[desc] == nil then
+					state.hiddenGuis[desc] = desc.Enabled
+				end
+				pcall(function() desc.Enabled = false end)
+			end
+		end))
 
-	if not isAlivePlayer(state.targetPlayer) then
-		selectNextAliveTarget(state.targetPlayer)
-	end
-
-	local target = state.targetPlayer
-	if not target or not isAlivePlayer(target) then
-		applyFullNoclipStep(false)
-		return
-	end
-
-	local myChar = player.Character
-	local myRoot = getRoot(myChar)
-	local footBottom = getFootBottomReference(target.Character)
-	if not myChar or not myRoot or not footBottom then return end
-
-	applyFullNoclipStep(true)
-	applyAntiRagdoll(myChar)
-
-	local touchGap = FOOT_OFFSET_PRESETS[state.offsetIdx] or 0.2
-	local headTopOffset = getHeadTopToRootOffset(myChar)
-	local desiredRootPos = Vector3.new(footBottom.X, footBottom.Y - headTopOffset - touchGap, footBottom.Z)
-
-	local delta = desiredRootPos - myRoot.Position
-	local dist = delta.Magnitude
-	local flySpeed = FLY_SPEED_PRESETS[state.flySpeedIdx] or 165
-	local stepDist = math.min(dist, flySpeed * math.max(dt, 0.015))
-
-	local nextPos = dist > 0.05 and (myRoot.Position + (delta.Unit * stepDist)) or desiredRootPos
-	local _, yRot, _ = myRoot.CFrame:ToOrientation()
-
-	pcall(function()
-		myRoot.AssemblyLinearVelocity = Vector3.zero
-		myRoot.AssemblyAngularVelocity = Vector3.zero
-		myRoot.CFrame = CFrame.new(nextPos) * CFrame.Angles(0, yRot, 0)
-	end)
-
-	triggerFarmLeftClick()
-end
-
-local function hookCharacterSafety(char)
-	if not char then return end
-	applyAntiRagdoll(char)
-	if options.hideNameplate then
-		setCharacterNameplateHidden(char, true)
+		local hum = char:FindFirstChildOfClass("Humanoid")
+		if hum then
+			bind(hum.StateChanged:Connect(function(_, newState)
+				if state.killed or not options.antiRagdoll then return end
+				if newState == Enum.HumanoidStateType.Ragdoll
+					or newState == Enum.HumanoidStateType.FallingDown
+					or newState == Enum.HumanoidStateType.PlatformStand
+					or newState == Enum.HumanoidStateType.Physics then
+					pcall(function()
+						hum.PlatformStand = false
+						hum:ChangeState(Enum.HumanoidStateType.Running)
+					end)
+				end
+			end))
+		end
 	end
 
-	bind(char.DescendantAdded:Connect(function(desc)
+	if player.Character then
+		hookCharacterSafety(player.Character)
+	end
+	bind(player.CharacterAdded:Connect(function(char)
+		table.clear(state.savedCanCollide)
+		table.clear(state.hiddenGuis)
+		state.noclipActive = false
+		hookCharacterSafety(char)
+	end))
+
+	bind(UserInputService.WindowFocused:Connect(function()
+		state.windowFocused = true
+	end))
+
+	bind(UserInputService.WindowFocusReleased:Connect(function()
+		state.windowFocused = false
+	end))
+
+	-- UI (AFNexploits Blue & Black Theme)
+	local guiParent = (gethui and gethui()) or player:WaitForChild("PlayerGui")
+	for _, old in ipairs(guiParent:GetChildren()) do
+		if old:IsA("ScreenGui") and old:GetAttribute("AFNFightInATownUI") == true then
+			old:Destroy()
+		end
+	end
+
+	local screenGui = Instance.new("ScreenGui")
+	screenGui.Name = makeName(14)
+	screenGui.ResetOnSpawn = false
+	screenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+	screenGui:SetAttribute("AFNFightInATownUI", true)
+	screenGui.Parent = guiParent
+
+	mainFrame = Instance.new("Frame")
+	mainFrame.Size = UDim2.new(0, 420, 0, 445)
+	mainFrame.Position = UDim2.new(0.5, -210, 0.5, -222)
+	mainFrame.BackgroundColor3 = Color3.fromRGB(9, 12, 18)
+	mainFrame.BackgroundTransparency = 0.04
+	mainFrame.BorderSizePixel = 0
+	mainFrame.Active = true
+	mainFrame.Draggable = true
+	mainFrame.Visible = state.menuOpen
+	mainFrame.Parent = screenGui
+
+	Instance.new("UICorner", mainFrame).CornerRadius = UDim.new(0, 12)
+
+	local mainStroke = Instance.new("UIStroke", mainFrame)
+	mainStroke.Color = Color3.fromRGB(32, 115, 235)
+	mainStroke.Transparency = 0.15
+	mainStroke.Thickness = 1.4
+
+	local mainGradient = Instance.new("UIGradient", mainFrame)
+	mainGradient.Color = ColorSequence.new({
+		ColorSequenceKeypoint.new(0, Color3.fromRGB(14, 24, 44)),
+		ColorSequenceKeypoint.new(0.55, Color3.fromRGB(10, 14, 22)),
+		ColorSequenceKeypoint.new(1, Color3.fromRGB(7, 9, 14))
+	})
+	mainGradient.Rotation = 135
+
+	local topBar = Instance.new("Frame", mainFrame)
+	topBar.Size = UDim2.new(1, 0, 0, 42)
+	topBar.BackgroundColor3 = Color3.fromRGB(12, 20, 36)
+	topBar.BorderSizePixel = 0
+	Instance.new("UICorner", topBar).CornerRadius = UDim.new(0, 12)
+
+	local accentDot = Instance.new("Frame", topBar)
+	accentDot.Size = UDim2.new(0, 8, 0, 8)
+	accentDot.Position = UDim2.new(0, 14, 0.5, -4)
+	accentDot.BackgroundColor3 = Color3.fromRGB(56, 152, 255)
+	accentDot.BorderSizePixel = 0
+	Instance.new("UICorner", accentDot).CornerRadius = UDim.new(1, 0)
+
+	local titleLbl = Instance.new("TextLabel", topBar)
+	titleLbl.Size = UDim2.new(0.66, -20, 1, 0)
+	titleLbl.Position = UDim2.new(0, 28, 0, 0)
+	titleLbl.BackgroundTransparency = 1
+	titleLbl.Text = "AFNexploits | Fight in a town"
+	titleLbl.TextColor3 = Color3.fromRGB(238, 245, 255)
+	titleLbl.Font = Enum.Font.GothamBold
+	titleLbl.TextSize = 14
+	titleLbl.TextXAlignment = Enum.TextXAlignment.Left
+
+	local killBtn = Instance.new("TextButton", topBar)
+	killBtn.Size = UDim2.new(0, 82, 0, 24)
+	killBtn.Position = UDim2.new(1, -92, 0.5, -12)
+	killBtn.BackgroundColor3 = Color3.fromRGB(22, 68, 148)
+	killBtn.TextColor3 = Color3.fromRGB(240, 248, 255)
+	killBtn.Font = Enum.Font.GothamBold
+	killBtn.TextSize = 11
+	killBtn.Text = "KILL UI"
+	killBtn.BorderSizePixel = 0
+	Instance.new("UICorner", killBtn).CornerRadius = UDim.new(0, 6)
+
+	local killStroke = Instance.new("UIStroke", killBtn)
+	killStroke.Color = Color3.fromRGB(64, 156, 255)
+	killStroke.Thickness = 1
+
+	local body = Instance.new("Frame", mainFrame)
+	body.Size = UDim2.new(1, -20, 1, -50)
+	body.Position = UDim2.new(0, 10, 0, 46)
+	body.BackgroundTransparency = 1
+
+	local list = Instance.new("UIListLayout", body)
+	list.Padding = UDim.new(0, 6)
+	list.SortOrder = Enum.SortOrder.LayoutOrder
+
+	local function makeToggleRow(text, key, order)
+		local row = Instance.new("Frame", body)
+		row.Size = UDim2.new(1, 0, 0, 36)
+		row.BackgroundColor3 = Color3.fromRGB(13, 20, 32)
+		row.BackgroundTransparency = 0.15
+		row.BorderSizePixel = 0
+		row.LayoutOrder = order
+		Instance.new("UICorner", row).CornerRadius = UDim.new(0, 8)
+
+		local s = Instance.new("UIStroke", row)
+		s.Color = Color3.fromRGB(28, 76, 150)
+		s.Transparency = 0.45
+		s.Thickness = 1
+
+		local tLbl = Instance.new("TextLabel", row)
+		tLbl.Size = UDim2.new(1, -72, 1, 0)
+		tLbl.Position = UDim2.new(0, 12, 0, 0)
+		tLbl.BackgroundTransparency = 1
+		tLbl.Text = text
+		tLbl.TextColor3 = Color3.fromRGB(238, 245, 255)
+		tLbl.Font = Enum.Font.GothamBold
+		tLbl.TextSize = 12
+		tLbl.TextXAlignment = Enum.TextXAlignment.Left
+
+		local track = Instance.new("TextButton", row)
+		track.Size = UDim2.new(0, 44, 0, 22)
+		track.Position = UDim2.new(1, -54, 0.5, -11)
+		track.BorderSizePixel = 0
+		track.Text = ""
+		Instance.new("UICorner", track).CornerRadius = UDim.new(1, 0)
+
+		local knob = Instance.new("Frame", track)
+		knob.Size = UDim2.new(0, 16, 0, 16)
+		knob.BackgroundColor3 = Color3.fromRGB(245, 250, 255)
+		knob.BorderSizePixel = 0
+		Instance.new("UICorner", knob).CornerRadius = UDim.new(1, 0)
+
+		local function refresh(instant)
+			local on = options[key] == true
+			local info = TweenInfo.new(instant and 0 or 0.14)
+			TweenService:Create(track, info, {
+				BackgroundColor3 = on and Color3.fromRGB(32, 115, 235) or Color3.fromRGB(22, 30, 44)
+			}):Play()
+			TweenService:Create(knob, info, {
+				Position = on and UDim2.new(1, -19, 0.5, -8) or UDim2.new(0, 3, 0.5, -8)
+			}):Play()
+		end
+
+		refresh(true)
+		bind(track.MouseButton1Click:Connect(function()
+			if state.killed then return end
+			options[key] = not options[key]
+			if (key == "autoKillFarm" and not options.autoKillFarm) or (key == "fullNoclip" and not options.fullNoclip) then
+				applyFullNoclipStep(false)
+			elseif key == "hideNameplate" then
+				setCharacterNameplateHidden(player.Character, options.hideNameplate)
+			end
+			refresh(false)
+		end))
+	end
+
+	local function makeCycleRow(labelText, getText, onCycle, order)
+		local row = Instance.new("Frame", body)
+		row.Size = UDim2.new(1, 0, 0, 36)
+		row.BackgroundColor3 = Color3.fromRGB(13, 20, 32)
+		row.BackgroundTransparency = 0.15
+		row.BorderSizePixel = 0
+		row.LayoutOrder = order
+		Instance.new("UICorner", row).CornerRadius = UDim.new(0, 8)
+
+		local s = Instance.new("UIStroke", row)
+		s.Color = Color3.fromRGB(28, 76, 150)
+		s.Transparency = 0.45
+		s.Thickness = 1
+
+		local lbl = Instance.new("TextLabel", row)
+		lbl.Size = UDim2.new(0.55, -12, 1, 0)
+		lbl.Position = UDim2.new(0, 12, 0, 0)
+		lbl.BackgroundTransparency = 1
+		lbl.Text = labelText
+		lbl.TextColor3 = Color3.fromRGB(238, 245, 255)
+		lbl.Font = Enum.Font.GothamBold
+		lbl.TextSize = 12
+		lbl.TextXAlignment = Enum.TextXAlignment.Left
+
+		local btn = Instance.new("TextButton", row)
+		btn.Size = UDim2.new(0.4, -8, 0, 24)
+		btn.Position = UDim2.new(0.6, -4, 0.5, -12)
+		btn.BackgroundColor3 = Color3.fromRGB(22, 68, 148)
+		btn.TextColor3 = Color3.fromRGB(240, 248, 255)
+		btn.Font = Enum.Font.GothamBold
+		btn.TextSize = 11
+		btn.Text = getText()
+		btn.BorderSizePixel = 0
+		Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 6)
+
+		bind(btn.MouseButton1Click:Connect(function()
+			if state.killed then return end
+			onCycle()
+			btn.Text = getText()
+			if state.refreshUiCallback then state.refreshUiCallback() end
+		end))
+	end
+
+	makeToggleRow("Auto Kill Farm", "autoKillFarm", 1)
+	makeToggleRow("Full No-Clip", "fullNoclip", 2)
+	makeToggleRow("Anti-Ragdoll", "antiRagdoll", 3)
+	makeToggleRow("Hide Nameplate", "hideNameplate", 4)
+
+	makeCycleRow("Fly Speed", function()
+		return tostring(FLY_SPEED_PRESETS[state.flySpeedIdx] or 165) .. " SPEED"
+	end, function()
+		state.flySpeedIdx = (state.flySpeedIdx % #FLY_SPEED_PRESETS) + 1
+	end, 5)
+
+	makeCycleRow("Foot Offset", function()
+		return string.format("%.1f STUD", FOOT_OFFSET_PRESETS[state.offsetIdx] or 0.2)
+	end, function()
+		state.offsetIdx = (state.offsetIdx % #FOOT_OFFSET_PRESETS) + 1
+	end, 6)
+
+	local targetRow = Instance.new("Frame", body)
+	targetRow.Size = UDim2.new(1, 0, 0, 40)
+	targetRow.BackgroundColor3 = Color3.fromRGB(13, 20, 32)
+	targetRow.BackgroundTransparency = 0.15
+	targetRow.BorderSizePixel = 0
+	targetRow.LayoutOrder = 7
+	Instance.new("UICorner", targetRow).CornerRadius = UDim.new(0, 8)
+
+	local targetStroke = Instance.new("UIStroke", targetRow)
+	targetStroke.Color = Color3.fromRGB(28, 76, 150)
+	targetStroke.Transparency = 0.45
+	targetStroke.Thickness = 1
+
+	local targetLabel = Instance.new("TextLabel", targetRow)
+	targetLabel.Size = UDim2.new(0.45, -10, 1, 0)
+	targetLabel.Position = UDim2.new(0, 12, 0, 0)
+	targetLabel.BackgroundTransparency = 1
+	targetLabel.Text = "Target: None"
+	targetLabel.TextColor3 = Color3.fromRGB(238, 245, 255)
+	targetLabel.Font = Enum.Font.GothamBold
+	targetLabel.TextSize = 12
+	targetLabel.TextTruncate = Enum.TextTruncate.AtEnd
+	targetLabel.TextXAlignment = Enum.TextXAlignment.Left
+
+	local selectBtn = Instance.new("TextButton", targetRow)
+	selectBtn.Size = UDim2.new(0.33, -4, 0, 26)
+	selectBtn.Position = UDim2.new(0.46, 0, 0.5, -13)
+	selectBtn.BackgroundColor3 = Color3.fromRGB(32, 115, 235)
+	selectBtn.TextColor3 = Color3.fromRGB(245, 250, 255)
+	selectBtn.Font = Enum.Font.GothamBold
+	selectBtn.TextSize = 11
+	selectBtn.Text = "SELECT TARGET"
+	selectBtn.BorderSizePixel = 0
+	Instance.new("UICorner", selectBtn).CornerRadius = UDim.new(0, 6)
+
+	local refreshBtn = Instance.new("TextButton", targetRow)
+	refreshBtn.Size = UDim2.new(0.19, -4, 0, 26)
+	refreshBtn.Position = UDim2.new(0.80, 0, 0.5, -13)
+	refreshBtn.BackgroundColor3 = Color3.fromRGB(18, 34, 62)
+	refreshBtn.TextColor3 = Color3.fromRGB(220, 238, 255)
+	refreshBtn.Font = Enum.Font.GothamBold
+	refreshBtn.TextSize = 10
+	refreshBtn.Text = "REFRESH"
+	refreshBtn.BorderSizePixel = 0
+	Instance.new("UICorner", refreshBtn).CornerRadius = UDim.new(0, 6)
+
+	local statusLbl = Instance.new("TextLabel", body)
+	statusLbl.Size = UDim2.new(1, 0, 0, 18)
+	statusLbl.BackgroundTransparency = 1
+	statusLbl.Text = "Players: 0  •  Auto Refresh: 5:00"
+	statusLbl.TextColor3 = Color3.fromRGB(142, 174, 218)
+	statusLbl.Font = Enum.Font.Gotham
+	statusLbl.TextSize = 11
+	statusLbl.LayoutOrder = 8
+
+	state.refreshUiCallback = function()
 		if state.killed then return end
-		if options.fullNoclip and state.noclipActive and desc:IsA("BasePart") then
-			if state.savedCanCollide[desc] == nil then
-				state.savedCanCollide[desc] = desc.CanCollide
-			end
-			pcall(function() desc.CanCollide = false end)
+		if state.targetPlayer and state.targetPlayer.Parent then
+			local idxText = state.listIndex > 0 and (" (" .. state.listIndex .. "/" .. #state.playerList .. ")") or ""
+			local hum = state.targetPlayer.Character and state.targetPlayer.Character:FindFirstChildOfClass("Humanoid")
+			local hpText = hum and (" [" .. math.floor(hum.Health) .. " HP]") or ""
+			targetLabel.Text = "Target: " .. (state.targetPlayer.DisplayName or state.targetPlayer.Name) .. idxText .. hpText
+		else
+			targetLabel.Text = "Target: None"
 		end
-		if options.antiRagdoll and (desc:IsA("BallSocketConstraint") or desc:IsA("HingeConstraint")) then
-			if desc.Name:lower():find("ragdoll") then
-				pcall(function() desc:Destroy() end)
-			end
+		local rem = math.max(0, math.ceil(REFRESH_INTERVAL - (os.clock() - state.lastRefreshAt)))
+		local mins = math.floor(rem / 60)
+		local secs = rem % 60
+		statusLbl.Text = string.format("Players: %d  •  Auto Refresh: %d:%02d", #state.playerList, mins, secs)
+	end
+
+	local footer = Instance.new("TextLabel", body)
+	footer.Size = UDim2.new(1, 0, 0, 16)
+	footer.BackgroundTransparency = 1
+	footer.Text = "AFNexploits  •  RightShift : Toggle Menu"
+	footer.TextColor3 = Color3.fromRGB(72, 162, 255)
+	footer.Font = Enum.Font.GothamBold
+	footer.TextSize = 11
+	footer.LayoutOrder = 9
+
+	local function killUiAndScript()
+		if state.killed then return end
+		state.killed = true
+		options.autoKillFarm = false
+		options.fullNoclip = false
+		options.antiRagdoll = false
+		options.hideNameplate = false
+		applyFullNoclipStep(false)
+		setCharacterNameplateHidden(player.Character, false)
+
+		for _, conn in ipairs(state.connections) do
+			pcall(function() conn:Disconnect() end)
 		end
-		if options.hideNameplate and desc:IsA("BillboardGui") then
-			if state.hiddenGuis[desc] == nil then
-				state.hiddenGuis[desc] = desc.Enabled
-			end
-			pcall(function() desc.Enabled = false end)
+		table.clear(state.connections)
+
+		if screenGui and screenGui.Parent then
+			pcall(function() screenGui:Destroy() end)
+		end
+	end
+
+	bind(selectBtn.MouseButton1Click:Connect(function()
+		if state.killed then return end
+		cycleTargetPlayer()
+	end))
+
+	bind(refreshBtn.MouseButton1Click:Connect(function()
+		if state.killed then return end
+		refreshPlayerList(true)
+	end))
+
+	bind(killBtn.MouseButton1Click:Connect(killUiAndScript))
+
+	bind(UserInputService.InputBegan:Connect(function(input, gp)
+		if state.killed or gp then return end
+		if input.KeyCode == state.menuKey then
+			state.menuOpen = not state.menuOpen
+			mainFrame.Visible = state.menuOpen
 		end
 	end))
 
-	local hum = char:FindFirstChildOfClass("Humanoid")
-	if hum then
-		bind(hum.StateChanged:Connect(function(_, newState)
-			if state.killed or not options.antiRagdoll then return end
-			if newState == Enum.HumanoidStateType.Ragdoll
-				or newState == Enum.HumanoidStateType.FallingDown
-				or newState == Enum.HumanoidStateType.PlatformStand
-				or newState == Enum.HumanoidStateType.Physics then
-				pcall(function()
-					hum.PlatformStand = false
-					hum:ChangeState(Enum.HumanoidStateType.Running)
-				end)
+	bind(RunService.Stepped:Connect(function()
+		if state.killed then return end
+		if options.fullNoclip and (options.autoKillFarm or state.noclipActive) then
+			applyFullNoclipStep(true)
+		end
+		if options.antiRagdoll and player.Character then
+			applyAntiRagdoll(player.Character)
+		end
+	end))
+
+	bind(RunService.Heartbeat:Connect(function(dt)
+		if state.killed then return end
+		state.lastStepAt = os.clock()
+
+		if (os.clock() - state.lastRefreshAt) >= REFRESH_INTERVAL then
+			refreshPlayerList(true)
+		end
+
+		stepAutoKillFarm(dt)
+	end))
+
+	task.spawn(function()
+		while not state.killed do
+			local now = os.clock()
+			if (now - state.lastStepAt) >= 0.05 then
+				local dt = math.clamp(now - state.lastStepAt, 0.016, 0.25)
+				state.lastStepAt = now
+				if (now - state.lastRefreshAt) >= REFRESH_INTERVAL then
+					refreshPlayerList(true)
+				end
+				if options.fullNoclip and (options.autoKillFarm or state.noclipActive) then
+					applyFullNoclipStep(true)
+				end
+				if options.antiRagdoll and player.Character then
+					applyAntiRagdoll(player.Character)
+				end
+				stepAutoKillFarm(dt)
 			end
-		end))
-	end
+			if state.refreshUiCallback then
+				state.refreshUiCallback()
+			end
+			task.wait(0.05)
+		end
+	end)
+
+	refreshPlayerList(false)
 end
 
-if player.Character then
-	hookCharacterSafety(player.Character)
-end
-bind(player.CharacterAdded:Connect(function(char)
-	table.clear(state.savedCanCollide)
-	table.clear(state.hiddenGuis)
-	state.noclipActive = false
-	hookCharacterSafety(char)
-end))
-
-bind(UserInputService.WindowFocused:Connect(function()
-	state.windowFocused = true
-end))
-
-bind(UserInputService.WindowFocusReleased:Connect(function()
-	state.windowFocused = false
-end))
-
--- UI (AFNexploits Blue & Black Theme)
+-- Key Gate UI
 local guiParent = (gethui and gethui()) or player:WaitForChild("PlayerGui")
 for _, old in ipairs(guiParent:GetChildren()) do
-	if old:IsA("ScreenGui") and old:GetAttribute("AFNFightInATownUI") == true then
+	if old:IsA("ScreenGui") and old:GetAttribute("AFNKeyGateUI") == true then
 		old:Destroy()
 	end
 end
 
-local screenGui = Instance.new("ScreenGui")
-screenGui.Name = makeName(14)
-screenGui.ResetOnSpawn = false
-screenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
-screenGui:SetAttribute("AFNFightInATownUI", true)
-screenGui.Parent = guiParent
+local keyGui = Instance.new("ScreenGui")
+keyGui.Name = makeName(14)
+keyGui.ResetOnSpawn = false
+keyGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+keyGui:SetAttribute("AFNKeyGateUI", true)
+keyGui.Parent = guiParent
 
-mainFrame = Instance.new("Frame")
-mainFrame.Size = UDim2.new(0, 420, 0, 445)
-mainFrame.Position = UDim2.new(0.5, -210, 0.5, -222)
-mainFrame.BackgroundColor3 = Color3.fromRGB(9, 12, 18)
-mainFrame.BackgroundTransparency = 0.04
-mainFrame.BorderSizePixel = 0
-mainFrame.Active = true
-mainFrame.Draggable = true
-mainFrame.Visible = state.menuOpen
-mainFrame.Parent = screenGui
+local keyFrame = Instance.new("Frame", keyGui)
+keyFrame.Size = UDim2.new(0, 360, 0, 225)
+keyFrame.Position = UDim2.new(0.5, -180, 0.5, -112)
+keyFrame.BackgroundColor3 = Color3.fromRGB(9, 12, 18)
+keyFrame.BorderSizePixel = 0
+keyFrame.Active = true
+keyFrame.Draggable = true
+Instance.new("UICorner", keyFrame).CornerRadius = UDim.new(0, 12)
 
-Instance.new("UICorner", mainFrame).CornerRadius = UDim.new(0, 12)
+local keyStroke = Instance.new("UIStroke", keyFrame)
+keyStroke.Color = Color3.fromRGB(32, 115, 235)
+keyStroke.Thickness = 1.4
 
-local mainStroke = Instance.new("UIStroke", mainFrame)
-mainStroke.Color = Color3.fromRGB(32, 115, 235)
-mainStroke.Transparency = 0.15
-mainStroke.Thickness = 1.4
+local keyTitle = Instance.new("TextLabel", keyFrame)
+keyTitle.Size = UDim2.new(1, -24, 0, 34)
+keyTitle.Position = UDim2.new(0, 12, 0, 10)
+keyTitle.BackgroundTransparency = 1
+keyTitle.Text = "AFNexploits | LootLabs Key"
+keyTitle.TextColor3 = Color3.fromRGB(238, 245, 255)
+keyTitle.Font = Enum.Font.GothamBold
+keyTitle.TextSize = 15
+keyTitle.TextXAlignment = Enum.TextXAlignment.Left
 
-local mainGradient = Instance.new("UIGradient", mainFrame)
-mainGradient.Color = ColorSequence.new({
-	ColorSequenceKeypoint.new(0, Color3.fromRGB(14, 24, 44)),
-	ColorSequenceKeypoint.new(0.55, Color3.fromRGB(10, 14, 22)),
-	ColorSequenceKeypoint.new(1, Color3.fromRGB(7, 9, 14))
-})
-mainGradient.Rotation = 135
+local keyInfo = Instance.new("TextLabel", keyFrame)
+keyInfo.Size = UDim2.new(1, -24, 0, 20)
+keyInfo.Position = UDim2.new(0, 12, 0, 42)
+keyInfo.BackgroundTransparency = 1
+keyInfo.Text = KEY_LINK_TEXT
+keyInfo.TextColor3 = Color3.fromRGB(92, 175, 255)
+keyInfo.Font = Enum.Font.GothamBold
+keyInfo.TextSize = 11
+keyInfo.TextXAlignment = Enum.TextXAlignment.Left
 
-local topBar = Instance.new("Frame", mainFrame)
-topBar.Size = UDim2.new(1, 0, 0, 42)
-topBar.BackgroundColor3 = Color3.fromRGB(12, 20, 36)
-topBar.BorderSizePixel = 0
-Instance.new("UICorner", topBar).CornerRadius = UDim.new(0, 12)
+local keyBox = Instance.new("TextBox", keyFrame)
+keyBox.Size = UDim2.new(1, -24, 0, 38)
+keyBox.Position = UDim2.new(0, 12, 0, 72)
+keyBox.BackgroundColor3 = Color3.fromRGB(15, 23, 38)
+keyBox.TextColor3 = Color3.fromRGB(245, 250, 255)
+keyBox.PlaceholderText = "Enter your key..."
+keyBox.PlaceholderColor3 = Color3.fromRGB(120, 145, 180)
+keyBox.Text = ""
+keyBox.ClearTextOnFocus = false
+keyBox.Font = Enum.Font.GothamBold
+keyBox.TextSize = 13
+keyBox.BorderSizePixel = 0
+Instance.new("UICorner", keyBox).CornerRadius = UDim.new(0, 8)
 
-local accentDot = Instance.new("Frame", topBar)
-accentDot.Size = UDim2.new(0, 8, 0, 8)
-accentDot.Position = UDim2.new(0, 14, 0.5, -4)
-accentDot.BackgroundColor3 = Color3.fromRGB(56, 152, 255)
-accentDot.BorderSizePixel = 0
-Instance.new("UICorner", accentDot).CornerRadius = UDim.new(1, 0)
+local statusText = Instance.new("TextLabel", keyFrame)
+statusText.Size = UDim2.new(1, -24, 0, 18)
+statusText.Position = UDim2.new(0, 12, 0, 116)
+statusText.BackgroundTransparency = 1
+statusText.Text = "Click GET KEY to copy LootLabs link"
+statusText.TextColor3 = Color3.fromRGB(150, 178, 214)
+statusText.Font = Enum.Font.Gotham
+statusText.TextSize = 11
+statusText.TextXAlignment = Enum.TextXAlignment.Left
 
-local titleLbl = Instance.new("TextLabel", topBar)
-titleLbl.Size = UDim2.new(0.66, -20, 1, 0)
-titleLbl.Position = UDim2.new(0, 28, 0, 0)
-titleLbl.BackgroundTransparency = 1
-titleLbl.Text = "AFNexploits | Fight in a town"
-titleLbl.TextColor3 = Color3.fromRGB(238, 245, 255)
-titleLbl.Font = Enum.Font.GothamBold
-titleLbl.TextSize = 14
-titleLbl.TextXAlignment = Enum.TextXAlignment.Left
+local checkBtn = Instance.new("TextButton", keyFrame)
+checkBtn.Size = UDim2.new(0.34, -10, 0, 34)
+checkBtn.Position = UDim2.new(0, 12, 1, -46)
+checkBtn.BackgroundColor3 = Color3.fromRGB(32, 115, 235)
+checkBtn.TextColor3 = Color3.fromRGB(245, 250, 255)
+checkBtn.Font = Enum.Font.GothamBold
+checkBtn.TextSize = 11
+checkBtn.Text = "CHECK KEY"
+checkBtn.BorderSizePixel = 0
+Instance.new("UICorner", checkBtn).CornerRadius = UDim.new(0, 8)
 
-local killBtn = Instance.new("TextButton", topBar)
-killBtn.Size = UDim2.new(0, 82, 0, 24)
-killBtn.Position = UDim2.new(1, -92, 0.5, -12)
-killBtn.BackgroundColor3 = Color3.fromRGB(22, 68, 148)
-killBtn.TextColor3 = Color3.fromRGB(240, 248, 255)
-killBtn.Font = Enum.Font.GothamBold
-killBtn.TextSize = 11
-killBtn.Text = "KILL UI"
-killBtn.BorderSizePixel = 0
-Instance.new("UICorner", killBtn).CornerRadius = UDim.new(0, 6)
+local getKeyBtn = Instance.new("TextButton", keyFrame)
+getKeyBtn.Size = UDim2.new(0.34, -8, 0, 34)
+getKeyBtn.Position = UDim2.new(0.34, 2, 1, -46)
+getKeyBtn.BackgroundColor3 = Color3.fromRGB(20, 58, 124)
+getKeyBtn.TextColor3 = Color3.fromRGB(240, 248, 255)
+getKeyBtn.Font = Enum.Font.GothamBold
+getKeyBtn.TextSize = 11
+getKeyBtn.Text = "GET KEY"
+getKeyBtn.BorderSizePixel = 0
+Instance.new("UICorner", getKeyBtn).CornerRadius = UDim.new(0, 8)
 
-local killStroke = Instance.new("UIStroke", killBtn)
-killStroke.Color = Color3.fromRGB(64, 156, 255)
-killStroke.Thickness = 1
+local closeBtn = Instance.new("TextButton", keyFrame)
+closeBtn.Size = UDim2.new(0.30, -10, 0, 34)
+closeBtn.Position = UDim2.new(0.68, 4, 1, -46)
+closeBtn.BackgroundColor3 = Color3.fromRGB(18, 28, 46)
+closeBtn.TextColor3 = Color3.fromRGB(215, 230, 250)
+closeBtn.Font = Enum.Font.GothamBold
+closeBtn.TextSize = 11
+closeBtn.Text = "CLOSE"
+closeBtn.BorderSizePixel = 0
+Instance.new("UICorner", closeBtn).CornerRadius = UDim.new(0, 8)
 
-local body = Instance.new("Frame", mainFrame)
-body.Size = UDim2.new(1, -20, 1, -50)
-body.Position = UDim2.new(0, 10, 0, 46)
-body.BackgroundTransparency = 1
-
-local list = Instance.new("UIListLayout", body)
-list.Padding = UDim.new(0, 6)
-list.SortOrder = Enum.SortOrder.LayoutOrder
-
-local function makeToggleRow(text, key, order)
-	local row = Instance.new("Frame", body)
-	row.Size = UDim2.new(1, 0, 0, 36)
-	row.BackgroundColor3 = Color3.fromRGB(13, 20, 32)
-	row.BackgroundTransparency = 0.15
-	row.BorderSizePixel = 0
-	row.LayoutOrder = order
-	Instance.new("UICorner", row).CornerRadius = UDim.new(0, 8)
-
-	local s = Instance.new("UIStroke", row)
-	s.Color = Color3.fromRGB(28, 76, 150)
-	s.Transparency = 0.45
-	s.Thickness = 1
-
-	local tLbl = Instance.new("TextLabel", row)
-	tLbl.Size = UDim2.new(1, -72, 1, 0)
-	tLbl.Position = UDim2.new(0, 12, 0, 0)
-	tLbl.BackgroundTransparency = 1
-	tLbl.Text = text
-	tLbl.TextColor3 = Color3.fromRGB(238, 245, 255)
-	tLbl.Font = Enum.Font.GothamBold
-	tLbl.TextSize = 12
-	tLbl.TextXAlignment = Enum.TextXAlignment.Left
-
-	local track = Instance.new("TextButton", row)
-	track.Size = UDim2.new(0, 44, 0, 22)
-	track.Position = UDim2.new(1, -54, 0.5, -11)
-	track.BorderSizePixel = 0
-	track.Text = ""
-	Instance.new("UICorner", track).CornerRadius = UDim.new(1, 0)
-
-	local knob = Instance.new("Frame", track)
-	knob.Size = UDim2.new(0, 16, 0, 16)
-	knob.BackgroundColor3 = Color3.fromRGB(245, 250, 255)
-	knob.BorderSizePixel = 0
-	Instance.new("UICorner", knob).CornerRadius = UDim.new(1, 0)
-
-	local function refresh(instant)
-		local on = options[key] == true
-		local info = TweenInfo.new(instant and 0 or 0.14)
-		TweenService:Create(track, info, {
-			BackgroundColor3 = on and Color3.fromRGB(32, 115, 235) or Color3.fromRGB(22, 30, 44)
-		}):Play()
-		TweenService:Create(knob, info, {
-			Position = on and UDim2.new(1, -19, 0.5, -8) or UDim2.new(0, 3, 0.5, -8)
-		}):Play()
-	end
-
-	refresh(true)
-	bind(track.MouseButton1Click:Connect(function()
-		if state.killed then return end
-		options[key] = not options[key]
-		if (key == "autoKillFarm" and not options.autoKillFarm) or (key == "fullNoclip" and not options.fullNoclip) then
-			applyFullNoclipStep(false)
-		elseif key == "hideNameplate" then
-			setCharacterNameplateHidden(player.Character, options.hideNameplate)
-		end
-		refresh(false)
-	end))
-end
-
-local function makeCycleRow(labelText, getText, onCycle, order)
-	local row = Instance.new("Frame", body)
-	row.Size = UDim2.new(1, 0, 0, 36)
-	row.BackgroundColor3 = Color3.fromRGB(13, 20, 32)
-	row.BackgroundTransparency = 0.15
-	row.BorderSizePixel = 0
-	row.LayoutOrder = order
-	Instance.new("UICorner", row).CornerRadius = UDim.new(0, 8)
-
-	local s = Instance.new("UIStroke", row)
-	s.Color = Color3.fromRGB(28, 76, 150)
-	s.Transparency = 0.45
-	s.Thickness = 1
-
-	local lbl = Instance.new("TextLabel", row)
-	lbl.Size = UDim2.new(0.55, -12, 1, 0)
-	lbl.Position = UDim2.new(0, 12, 0, 0)
-	lbl.BackgroundTransparency = 1
-	lbl.Text = labelText
-	lbl.TextColor3 = Color3.fromRGB(238, 245, 255)
-	lbl.Font = Enum.Font.GothamBold
-	lbl.TextSize = 12
-	lbl.TextXAlignment = Enum.TextXAlignment.Left
-
-	local btn = Instance.new("TextButton", row)
-	btn.Size = UDim2.new(0.4, -8, 0, 24)
-	btn.Position = UDim2.new(0.6, -4, 0.5, -12)
-	btn.BackgroundColor3 = Color3.fromRGB(22, 68, 148)
-	btn.TextColor3 = Color3.fromRGB(240, 248, 255)
-	btn.Font = Enum.Font.GothamBold
-	btn.TextSize = 11
-	btn.Text = getText()
-	btn.BorderSizePixel = 0
-	Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 6)
-
-	bind(btn.MouseButton1Click:Connect(function()
-		if state.killed then return end
-		onCycle()
-		btn.Text = getText()
-		if state.refreshUiCallback then state.refreshUiCallback() end
-	end))
-end
-
-makeToggleRow("Auto Kill Farm", "autoKillFarm", 1)
-makeToggleRow("Full No-Clip", "fullNoclip", 2)
-makeToggleRow("Anti-Ragdoll", "antiRagdoll", 3)
-makeToggleRow("Hide Nameplate", "hideNameplate", 4)
-
-makeCycleRow("Fly Speed", function()
-	return tostring(FLY_SPEED_PRESETS[state.flySpeedIdx] or 165) .. " SPEED"
-end, function()
-	state.flySpeedIdx = (state.flySpeedIdx % #FLY_SPEED_PRESETS) + 1
-end, 5)
-
-makeCycleRow("Foot Offset", function()
-	return string.format("%.1f STUD", FOOT_OFFSET_PRESETS[state.offsetIdx] or 0.2)
-end, function()
-	state.offsetIdx = (state.offsetIdx % #FOOT_OFFSET_PRESETS) + 1
-end, 6)
-
--- Target Selection Row
-local targetRow = Instance.new("Frame", body)
-targetRow.Size = UDim2.new(1, 0, 0, 40)
-targetRow.BackgroundColor3 = Color3.fromRGB(13, 20, 32)
-targetRow.BackgroundTransparency = 0.15
-targetRow.BorderSizePixel = 0
-targetRow.LayoutOrder = 7
-Instance.new("UICorner", targetRow).CornerRadius = UDim.new(0, 8)
-
-local targetStroke = Instance.new("UIStroke", targetRow)
-targetStroke.Color = Color3.fromRGB(28, 76, 150)
-targetStroke.Transparency = 0.45
-targetStroke.Thickness = 1
-
-local targetLabel = Instance.new("TextLabel", targetRow)
-targetLabel.Size = UDim2.new(0.45, -10, 1, 0)
-targetLabel.Position = UDim2.new(0, 12, 0, 0)
-targetLabel.BackgroundTransparency = 1
-targetLabel.Text = "Target: None"
-targetLabel.TextColor3 = Color3.fromRGB(238, 245, 255)
-targetLabel.Font = Enum.Font.GothamBold
-targetLabel.TextSize = 12
-targetLabel.TextTruncate = Enum.TextTruncate.AtEnd
-targetLabel.TextXAlignment = Enum.TextXAlignment.Left
-
-local selectBtn = Instance.new("TextButton", targetRow)
-selectBtn.Size = UDim2.new(0.33, -4, 0, 26)
-selectBtn.Position = UDim2.new(0.46, 0, 0.5, -13)
-selectBtn.BackgroundColor3 = Color3.fromRGB(32, 115, 235)
-selectBtn.TextColor3 = Color3.fromRGB(245, 250, 255)
-selectBtn.Font = Enum.Font.GothamBold
-selectBtn.TextSize = 11
-selectBtn.Text = "SELECT TARGET"
-selectBtn.BorderSizePixel = 0
-Instance.new("UICorner", selectBtn).CornerRadius = UDim.new(0, 6)
-
-local refreshBtn = Instance.new("TextButton", targetRow)
-refreshBtn.Size = UDim2.new(0.19, -4, 0, 26)
-refreshBtn.Position = UDim2.new(0.80, 0, 0.5, -13)
-refreshBtn.BackgroundColor3 = Color3.fromRGB(18, 34, 62)
-refreshBtn.TextColor3 = Color3.fromRGB(220, 238, 255)
-refreshBtn.Font = Enum.Font.GothamBold
-refreshBtn.TextSize = 10
-refreshBtn.Text = "REFRESH"
-refreshBtn.BorderSizePixel = 0
-Instance.new("UICorner", refreshBtn).CornerRadius = UDim.new(0, 6)
-
-local statusLbl = Instance.new("TextLabel", body)
-statusLbl.Size = UDim2.new(1, 0, 0, 18)
-statusLbl.BackgroundTransparency = 1
-statusLbl.Text = "Players: 0  •  Auto Refresh: 5:00"
-statusLbl.TextColor3 = Color3.fromRGB(142, 174, 218)
-statusLbl.Font = Enum.Font.Gotham
-statusLbl.TextSize = 11
-statusLbl.LayoutOrder = 8
-
-state.refreshUiCallback = function()
-	if state.killed then return end
-	if state.targetPlayer and state.targetPlayer.Parent then
-		local idxText = state.listIndex > 0 and (" (" .. state.listIndex .. "/" .. #state.playerList .. ")") or ""
-		local hum = state.targetPlayer.Character and state.targetPlayer.Character:FindFirstChildOfClass("Humanoid")
-		local hpText = hum and (" [" .. math.floor(hum.Health) .. " HP]") or ""
-		targetLabel.Text = "Target: " .. (state.targetPlayer.DisplayName or state.targetPlayer.Name) .. idxText .. hpText
+getKeyBtn.MouseButton1Click:Connect(function()
+	local copied = copyToClipboard(LOOTLABS_URL)
+	if copied then
+		statusText.Text = "Link copied! Open in browser to get key"
+		statusText.TextColor3 = Color3.fromRGB(92, 175, 255)
 	else
-		targetLabel.Text = "Target: None"
-	end
-	local rem = math.max(0, math.ceil(REFRESH_INTERVAL - (os.clock() - state.lastRefreshAt)))
-	local mins = math.floor(rem / 60)
-	local secs = rem % 60
-	statusLbl.Text = string.format("Players: %d  •  Auto Refresh: %d:%02d", #state.playerList, mins, secs)
-end
-
-local footer = Instance.new("TextLabel", body)
-footer.Size = UDim2.new(1, 0, 0, 16)
-footer.BackgroundTransparency = 1
-footer.Text = "AFNexploits  •  RightShift : Toggle Menu"
-footer.TextColor3 = Color3.fromRGB(72, 162, 255)
-footer.Font = Enum.Font.GothamBold
-footer.TextSize = 11
-footer.LayoutOrder = 9
-
-local function killUiAndScript()
-	if state.killed then return end
-	state.killed = true
-	options.autoKillFarm = false
-	options.fullNoclip = false
-	options.antiRagdoll = false
-	options.hideNameplate = false
-	applyFullNoclipStep(false)
-	setCharacterNameplateHidden(player.Character, false)
-
-	for _, conn in ipairs(state.connections) do
-		pcall(function() conn:Disconnect() end)
-	end
-	table.clear(state.connections)
-
-	if screenGui and screenGui.Parent then
-		pcall(function() screenGui:Destroy() end)
-	end
-end
-
-bind(selectBtn.MouseButton1Click:Connect(function()
-	if state.killed then return end
-	cycleTargetPlayer()
-end))
-
-bind(refreshBtn.MouseButton1Click:Connect(function()
-	if state.killed then return end
-	refreshPlayerList(true)
-end))
-
-bind(killBtn.MouseButton1Click:Connect(killUiAndScript))
-
-bind(UserInputService.InputBegan:Connect(function(input, gp)
-	if state.killed or gp then return end
-	if input.KeyCode == state.menuKey then
-		state.menuOpen = not state.menuOpen
-		mainFrame.Visible = state.menuOpen
-	end
-end))
-
-bind(RunService.Stepped:Connect(function()
-	if state.killed then return end
-	if options.fullNoclip and (options.autoKillFarm or state.noclipActive) then
-		applyFullNoclipStep(true)
-	end
-	if options.antiRagdoll and player.Character then
-		applyAntiRagdoll(player.Character)
-	end
-end))
-
-bind(RunService.Heartbeat:Connect(function(dt)
-	if state.killed then return end
-	state.lastStepAt = os.clock()
-
-	if (os.clock() - state.lastRefreshAt) >= REFRESH_INTERVAL then
-		refreshPlayerList(true)
-	end
-
-	stepAutoKillFarm(dt)
-end))
-
-task.spawn(function()
-	while not state.killed do
-		local now = os.clock()
-		if (now - state.lastStepAt) >= 0.05 then
-			local dt = math.clamp(now - state.lastStepAt, 0.016, 0.25)
-			state.lastStepAt = now
-			if (now - state.lastRefreshAt) >= REFRESH_INTERVAL then
-				refreshPlayerList(true)
-			end
-			if options.fullNoclip and (options.autoKillFarm or state.noclipActive) then
-				applyFullNoclipStep(true)
-			end
-			if options.antiRagdoll and player.Character then
-				applyAntiRagdoll(player.Character)
-			end
-			stepAutoKillFarm(dt)
-		end
-		if state.refreshUiCallback then
-			state.refreshUiCallback()
-		end
-		task.wait(0.05)
+		statusText.Text = LOOTLABS_URL
+		statusText.TextColor3 = Color3.fromRGB(235, 195, 95)
 	end
 end)
 
-refreshPlayerList(false)
+closeBtn.MouseButton1Click:Connect(function()
+	keyGui:Destroy()
+end)
+
+checkBtn.MouseButton1Click:Connect(function()
+	local typed = string.lower((keyBox.Text:gsub("^%s+", ""):gsub("%s+$", "")))
+	if typed == string.lower(EXPECTED_KEY) then
+		statusText.Text = "Key accepted! Loading menu..."
+		statusText.TextColor3 = Color3.fromRGB(95, 225, 155)
+		task.delay(0.25, function()
+			if keyGui and keyGui.Parent then
+				keyGui:Destroy()
+			end
+			startMainScript()
+		end)
+	else
+		statusText.Text = "Invalid key! Get it from LootLabs first."
+		statusText.TextColor3 = Color3.fromRGB(255, 105, 115)
+	end
+end)
